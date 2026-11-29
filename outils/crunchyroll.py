@@ -39,6 +39,11 @@ PAGE = 1000
 # Crunchyroll annonce "interval": 500, en millisecondes. Lu en secondes, la
 # premiere verification tombait apres la mort du code (300 s).
 ATTENTE = 3
+# Pauses entre deux essais quand le reseau lache (secondes, ~15 min au total).
+# Mesure : 3 des 4 routines du 08/11 au 29/11 sont mortes au premier appel, sur
+# un DNS pas encore pret, une connexion coupee par le poste ou un EOF SSL, alors
+# que le meme appel passait quelques minutes plus tard.
+REPRISES = (30, 60, 120, 240, 480)
 
 
 class SessionExpiree(Exception):
@@ -47,6 +52,27 @@ class SessionExpiree(Exception):
 
 def _entetes(auth):
     return {"User-Agent": UA, "Authorization": auth, "Accept": "application/json"}
+
+
+def _requete(methode, url, reprises=REPRISES, **kw):
+    """requests.request qui retente les pannes passageres : reseau (DNS, coupure,
+    SSL, delai) et reponses 429 ou 5xx. Tout autre statut revient tel quel a
+    l'appelant, qui decide. Leve la derniere erreur reseau si rien ne passe."""
+    for essai, pause in enumerate(tuple(reprises) + (None,), start=1):
+        try:
+            r = requests.request(methode, url, **kw)
+        except requests.exceptions.RequestException as exc:
+            if not isinstance(exc, (requests.exceptions.ConnectionError,
+                                    requests.exceptions.Timeout)) or pause is None:
+                raise
+            motif = type(exc).__name__
+        else:
+            if r.status_code != 429 and r.status_code < 500 or pause is None:
+                return r
+            motif = f"HTTP {r.status_code}"
+        print(f"  reseau : {motif} sur {url.split('?')[0]}, essai {essai}, "
+              f"nouvel essai dans {pause} s", flush=True)
+        time.sleep(pause)
 
 
 def _lire_session():
@@ -73,7 +99,7 @@ def jeton():
     session = _lire_session()
     if not session or not session.get("refresh_token"):
         raise SessionExpiree("aucune session Crunchyroll enregistree")
-    r = requests.post(f"{API}/auth/v1/token", headers=_entetes(CLIENT_AUTH), timeout=30, data={
+    r = _requete("POST", f"{API}/auth/v1/token", headers=_entetes(CLIENT_AUTH), timeout=30, data={
         "refresh_token": session["refresh_token"],
         "grant_type": "refresh_token",
         "scope": "offline_access",
@@ -100,7 +126,7 @@ def connexion_par_code(annoncer, essais=3):
     code a Quentin. Rend True des que l'activation est validee."""
     device_id = (_lire_session() or {}).get("device_id") or str(uuid.uuid4())
     for essai in range(1, essais + 1):
-        r = requests.post(f"{API}/auth/v1/device/code", headers=_entetes(CLIENT_AUTH), timeout=30, data={
+        r = _requete("POST", f"{API}/auth/v1/device/code", headers=_entetes(CLIENT_AUTH), timeout=30, data={
             "device_id": device_id,
             "device_type": "Crunchyroll for Linux",
             "device_name": "Veille animes",
@@ -113,7 +139,7 @@ def connexion_par_code(annoncer, essais=3):
         while time.time() < fin:
             time.sleep(ATTENTE)
             # En attente, Crunchyroll rend 204 sans corps ; un code mort, 400.
-            r = requests.post(f"{API}/auth/v1/device/token", headers=_entetes(CLIENT_AUTH), timeout=30,
+            r = _requete("POST", f"{API}/auth/v1/device/token", reprises=(10, 20), headers=_entetes(CLIENT_AUTH), timeout=30,
                               json={"device_id": device_id, "device_code": code["device_code"]})
             if r.status_code == 200 and r.text:
                 _ecrire_session(r.json(), device_id)
@@ -157,7 +183,7 @@ def exporter_historique(cible):
     # refuses au-dela de 10 (HTTP 400, mesure le 04/10).
     url = f"{API}/content/v2/{compte}/watch-history?page_size={PAGE}&locale={LOCALE}"
     for page in range(1, 201):
-        r = requests.get(url, headers=_entetes(f"Bearer {acces}"), timeout=60)
+        r = _requete("GET", url, headers=_entetes(f"Bearer {acces}"), timeout=60)
         if not r.ok:
             raise RuntimeError(f"lecture de l'historique, page {page} : HTTP {r.status_code} {r.text[:200]}")
         reponse = r.json()

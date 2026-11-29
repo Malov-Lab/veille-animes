@@ -55,9 +55,11 @@ def telegram(texte):
         if not token or not chat:
             log("  telegram : identifiants absents, pas d'alerte envoyee")
             return
-        import requests
-        r = requests.post(
-            f"https://api.telegram.org/bot{token}/sendMessage",
+        # Meme reprise que Crunchyroll : les 08/11 et 16/11, le reseau qui avait
+        # tue la routine a aussi perdu l'alerte, et la panne est passee inapercue.
+        r = crunchyroll._requete(
+            "POST", f"https://api.telegram.org/bot{token}/sendMessage",
+            reprises=(30, 60, 120),
             json={"chat_id": chat, "text": texte, "parse_mode": "HTML"},
             timeout=30, verify=False)
         log(f"  telegram : HTTP {r.status_code}")
