@@ -155,10 +155,12 @@ def _copier(src, dst):
 
 def etape_verification():
     """Refuse de publier une page cassee. Les tests du depot font foi."""
-    for test in ("test_logique.js", "test_rattachement.js"):
+    for test in ("test_logique.js", "test_rattachement.js", "test_suites.js"):
         _copier(os.path.join(OUTILS, test), os.path.join(TRAVAIL, test))
     sortie = lancer(["node", "test_logique.js"], TRAVAIL, "les tests de logique", timeout=300)
     sortie += lancer(["node", "test_rattachement.js"], TRAVAIL, "les tests de rattachement", timeout=300)
+    sortie += lancer(["node", "test_suites.js"], TRAVAIL, "les tests des suites", timeout=300)
+    sortie += lancer([PY, "test_suites.py"], OUTILS, "les tests du calcul des suites", timeout=300)
     if "0 echecs" not in sortie:
         raise RuntimeError("des tests ont echoue, la page n'est pas publiee")
 

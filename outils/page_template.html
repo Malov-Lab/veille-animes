@@ -378,6 +378,7 @@ const KEYS = {
   top:     "anime_veille_top",
   roots:   "anime_veille_roots",    // saison AniList -> oeuvre, mis en cache
   backup:  "anime_veille_backup_premerge",
+  vues:    "anime_veille_vues_exactes", // saisons marquees vues, a l'identifiant pres
 };
 
 const read = (key, fallback) => {
@@ -393,6 +394,10 @@ let RATINGS = read(KEYS.rating, {});           // { anilistId: 1..5 }
 let ADDED   = read(KEYS.added, []);            // vues ailleurs, entrees dans la liste
 let REMOVED = new Set(read(KEYS.removed, [])); // sorties de la liste
 let TOP     = read(KEYS.top, []);              // classement personnel, ordonne
+/* Les saisons reellement marquees vues, a l'identifiant pres. ADDED ne suffit
+   pas : la fusion par oeuvre y remplace la saison par sa racine, et l'onglet
+   Suites a besoin de savoir que c'est la saison 2, et pas la 1, qui a ete vue. */
+let SEEN_EXACT = new Set([...read(KEYS.vues, []), ...ADDED.map(a => a.id)]);
 
 /* Le rattachement est mis en cache, donc une erreur s'y installe pour toujours :
    avant le correctif, une requete perdue etait enregistree comme un verdict
@@ -417,6 +422,13 @@ function toast(text = "Enregistré") {
 }
 
 const CR_IDS = new Set(PROFILE.series.map(s => s.anilist_id));
+let LAST_LIVE = null;   // statuts AniList du moment, series et suites
+
+/* Vue pour de vrai : dans l'historique Crunchyroll ou marquee a la main, a
+   l'identifiant pres. Pas « rattachee a une oeuvre de la liste » : une suite
+   est par nature rattachee a une oeuvre vue, et isInList la masquait des sa
+   diffusion (Black Clover saison 2, Tougen Anki, novembre 2026).          */
+const reallySeen = id => !REMOVED.has(id) && (CR_IDS.has(id) || SEEN_EXACT.has(id));
 
 /* ================= une oeuvre, pas une saison =================
    AniList compte un media par saison : « Jujutsu Kaisen » et « Jujutsu Kaisen
@@ -523,6 +535,8 @@ function addToList({ id, title, cover, genres }) {
     ADDED.push({ id, title, cover, genres: genres || [], episodes: 0, last: new Date().toISOString() });
     write(KEYS.added, ADDED);
   }
+  SEEN_EXACT.add(id);
+  write(KEYS.vues, [...SEEN_EXACT]);
   refreshListRoots();
 }
 
@@ -537,6 +551,9 @@ function removeFromList(id) {
   }
   REMOVED.add(id);
   delete RATINGS[id];
+  // L'oeuvre entiere sort : ses saisons marquees vues aussi.
+  for (const v of [...SEEN_EXACT]) if (v === id || rootOf(v) === root) SEEN_EXACT.delete(v);
+  write(KEYS.vues, [...SEEN_EXACT]);
   write(KEYS.removed, [...REMOVED]);
   write(KEYS.rating, RATINGS);
   ADDED = ADDED.filter(a => rootOf(a.id) !== root && a.id !== id);
@@ -1045,26 +1062,69 @@ function renderRetard(live) {
   })).join("") + `</div>`;
 }
 
-function renderSuites() {
+/* ================= suites a venir =================
+   Le profil porte, pour chaque serie vue, toutes les suites a venir de sa
+   chaine SEQUEL (avec leur profondeur) et ses side stories et versions
+   alternatives du premier niveau. On n'en propose que la PROCHAINE : la plus
+   proche dans la chaine, au-dela de ce que Quentin a vu.                   */
+const UPCOMING = new Set(["NOT_YET_RELEASED", "RELEASING"]);
+const SAISONS_FR = { WINTER: "hiver", SPRING: "printemps", SUMMER: "été", FALL: "automne" };
+const MOIS_FR = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet",
+  "août", "septembre", "octobre", "novembre", "décembre"];
+
+/* Date d'une suite AniList, aussi precise que possible : mois, saison, annee. */
+function dateSuite(q) {
+  const y = q.start?.year || q.seasonYear || q.year;
+  if (!y) return null;
+  if (q.start?.year && q.start?.month) return `${MOIS_FR[q.start.month - 1]} ${q.start.year}`;
+  if (q.season && q.seasonYear) return `${SAISONS_FR[q.season] || ""} ${q.seasonYear}`.trim();
+  return String(y);
+}
+
+function suiteRows(live) {
+  const statut = q => (live && live[q.id]?.status) || q.status;
   const rows = [];
+  const deja = new Set();
   for (const s of PROFILE.series) {
-    for (const q of (s.sequels || [])) {
-      if (isInList(q.id)) continue;
-      if (!["NOT_YET_RELEASED", "RELEASING"].includes(q.status)) continue;
-      rows.push({ parent: s, q });
+    // Retiree de la liste = jamais vue : ses suites n'ont rien a faire ici.
+    if (REMOVED.has(s.anilist_id)) continue;
+    const seq = s.sequels || [];
+    const chaine = seq.filter(q => q.relation === "SEQUEL");
+    let vuJusqua = s.seen_depth || 0;
+    for (const q of chaine) if (reallySeen(q.id)) vuJusqua = Math.max(vuJusqua, q.depth || 1);
+    const candidates = chaine.filter(q =>
+      (q.depth || 1) > vuJusqua && !reallySeen(q.id) && UPCOMING.has(statut(q)));
+    const prochaine = Math.min(...candidates.map(q => q.depth || 1));
+    const retenues = [
+      ...candidates.filter(q => (q.depth || 1) === prochaine),
+      ...seq.filter(q => q.relation !== "SEQUEL" && (q.depth || 1) === 1
+        && !reallySeen(q.id) && UPCOMING.has(statut(q))),
+    ];
+    for (const q of retenues) {
+      if (deja.has(q.id)) continue;   // deux series vues d'une meme oeuvre
+      deja.add(q.id);
+      rows.push({ parent: s, q: { ...q, status: statut(q) } });
     }
   }
-  rows.sort((a, b) => (a.q.year || 9999) - (b.q.year || 9999));
+  // En cours d'abord, puis par date annoncee, l'inconnu a la fin.
+  const cle = q => q.status === "RELEASING" ? 0
+    : (q.start?.year || q.seasonYear || q.year || 9999) * 100 + (q.start?.month || 13);
+  rows.sort((a, b) => cle(a.q) - cle(b.q));
+  return rows;
+}
+
+function renderSuites(live = LAST_LIVE) {
+  const rows = suiteRows(live);
   badge("suites", rows.length);
   if (!rows.length) return empty("Aucune suite annoncée pour l'instant sur tes séries.");
 
   return `<div class="grid">` + rows.map(({ parent, q }) => card({
     url: q.url, cover: parent.cover,
     title: q.title,
-    meta: `Suite de ${parent.title_english || parent.title_romaji}`,
+    meta: `Suite de ${esc(parent.title_english || parent.title_romaji)}`,
     foot: q.status === "RELEASING"
       ? `<span class="pill ok">En cours</span>`
-      : `<span class="pill new">${q.year || "date inconnue"}</span>`
+      : `<span class="pill new">${esc(dateSuite(q) || "date inconnue")}</span>`
   })).join("") + `</div>`;
 }
 
@@ -1087,7 +1147,6 @@ function renderPourToi(items, meta) {
 }
 
 let LAST_SEASON = null;
-let LAST_LIVE = null;
 function renderSaison(list) {
   if (list) LAST_SEASON = list;
   const source = LAST_SEASON || [];
@@ -1434,6 +1493,7 @@ $("open-backup").onclick = () => {
     hidden: [...HIDDEN],
     removed: [...REMOVED],
     top: TOP,
+    vues: [...SEEN_EXACT],
     // Emportees pour que l'autre appareil n'ait pas a refaire les requetes
     // de rattachement des saisons a leur oeuvre.
     roots: ROOTS,
@@ -1462,6 +1522,8 @@ $("backup-restore").onclick = () => {
     HIDDEN  = new Set(Array.isArray(data.hidden) ? data.hidden : (data.seen || []));
     REMOVED = new Set(Array.isArray(data.removed) ? data.removed : []);
     TOP     = Array.isArray(data.top) ? data.top : [];
+    SEEN_EXACT = new Set([...(Array.isArray(data.vues) ? data.vues : []), ...ADDED.map(a => a.id)]);
+    write(KEYS.vues, [...SEEN_EXACT]);
     // v3 emporte le rattachement des saisons ; sans lui, il se refera tout seul.
     if (data.roots && typeof data.roots === "object") {
       ROOTS = { ...ROOTS, ...data.roots };
@@ -1507,7 +1569,11 @@ $("recalc").onclick = async () => {
   $("suites").innerHTML = renderSuites();
   $("pourtoi").innerHTML = renderPourToi(RECOS, {});
 
-  const ids = PROFILE.series.map(s => s.anilist_id).filter(Boolean);
+  // Les suites aussi : le profil a jusqu'a une semaine, un statut a pu changer.
+  const ids = [...new Set([
+    ...PROFILE.series.map(s => s.anilist_id),
+    ...PROFILE.series.flatMap(s => (s.sequels || []).map(q => q.id)),
+  ].filter(Boolean))];
   const live = {};
   try {
     for (let i = 0; i < ids.length; i += 50) {
@@ -1515,6 +1581,7 @@ $("recalc").onclick = async () => {
       for (const m of d.Page.media) live[m.id] = m;
     }
     LAST_LIVE = live;
+    $("suites").innerHTML = renderSuites(live);
     $("semaine").innerHTML = renderSemaine(live);
     $("retard").innerHTML = renderRetard(live);
 
@@ -1553,6 +1620,7 @@ async function regrouperParOeuvre(seasonMedia) {
     }
     const fusionnees = mergeState();
     $("maliste").innerHTML = renderMaListe();
+    $("suites").innerHTML = renderSuites();
     $("montop").innerHTML = renderTop();
     // Les notes viennent de bouger : le classement du retard en depend.
     if (LAST_LIVE) $("retard").innerHTML = renderRetard(LAST_LIVE);
