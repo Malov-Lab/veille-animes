@@ -177,6 +177,13 @@ def rescue_unmatched(profile, history_summary):
     profile["unmatched"] = still_missing
     profile["matched_count"] = len(profile["series"])
 
+    # Les rattrapees n'ont que les relations directes : meme calcul de suites
+    # que build_profile.py, chaine complete comprise.
+    rattrapees = [s for s in profile["series"] if "seen_depth" not in s]
+    if rattrapees:
+        from build_profile import refresh_sequels
+        refresh_sequels(rattrapees)
+
 
 def _relation_query(ids):
     """Plusieurs medias en une requete, par alias : meme principe que la page."""
@@ -399,6 +406,12 @@ def render_page(profile, recos, popular):
                 "watched_episodes": s.get("watched_episodes"),
                 "last_watched": s.get("last_watched"),
                 "sequels": s.get("sequels", []),
+                # Suites (lot 1) et MyAnimeList (lot 2) : ou Quentin en est dans
+                # la chaine, et les identifiants MAL connus pour dedoublonner.
+                "seen_depth": s.get("seen_depth", 0),
+                "idMal": s.get("idMal"),
+                "mal_ids": s.get("mal_ids", []),
+                "mal_tail": s.get("mal_tail"),
             }
             for s in profile["series"]
         ],

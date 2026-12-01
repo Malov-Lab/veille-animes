@@ -18,8 +18,9 @@ le commit et le push. Tu n'as rien à faire.
 - **La connexion à Crunchyroll se renouvelle seule** (voir plus bas). Le jour où
   Crunchyroll la refuse, la routine **t'envoie un code sur Telegram**, attend que
   tu le valides, puis continue.
-- Elle refuse de publier une page cassée : `test_logique.js` et
-  `test_rattachement.js` doivent passer, sinon rien n'est poussé.
+- Elle refuse de publier une page cassée : `test_logique.js`,
+  `test_rattachement.js`, `test_suites.js` et `test_suites.py` doivent passer,
+  sinon rien n'est poussé.
 - Trois garde-fous contre la publication d'un désastre silencieux : un historique
   vide, un historique qui a fondu de plus de 10 %, et un `anime.html`
   anormalement petit interrompent la routine.
@@ -143,6 +144,65 @@ avec la même règle. Résultat mesuré : **300 saisons, 215 œuvres**.
 - **Cas résiduel connu** : « That Time I Got Reincarnated as a Slime » garde
   deux vignettes. Sa saison 2 remonte à un OVA, format que la règle ne suit pas.
   Un cas sur 300, laissé tel quel plutôt que d'élargir la règle aux OVA.
+
+## L'onglet « Suites à venir »
+
+Refait le 2026-12-01. Mesure de départ : 13 suites affichées, 33 manquantes,
+toutes connues d'AniList. Trois causes, trois corrections.
+
+- **Toute la chaîne des `SEQUEL` est suivie.** Les séries sont appariées à leur
+  saison 1, et seules les relations directes étaient lues : Frieren S2 terminée
+  cachait Frieren S3. `build_profile.py` (`compute_sequels`) parcourt la chaîne
+  en largeur, à l'abri des boucles, par requêtes groupées de 10 avec pause et
+  reprise sur 429. Les `SIDE_STORY` et `ALTERNATIVE` restent au premier niveau
+  (les films One Piece). La page ne propose que la **prochaine** suite à venir
+  au-delà de ce qui est vu.
+- **Les suites sont recalculées à chaque routine**, même en `--incremental` :
+  l'appariement n'est pas refait, seule la chaîne est relue. Avant, le bloc était
+  recopié tel quel et un statut « en cours » restait figé (Clevatess S2). Si
+  AniList ne répond pas pour une série, ses anciennes suites sont gardées et la
+  routine le signale. `--sans-suites` saute ce recalcul. La page relit en plus le
+  statut des suites à l'ouverture.
+- **Une suite n'est masquée que si elle est vue pour de vrai** : dans
+  l'historique Crunchyroll, ou marquée à la main. Le test passait par
+  `isInList`, qui répond oui pour tout ce qui est rattaché à une œuvre vue, donc
+  pour toute suite dès sa diffusion (Black Clover S2, Tougen Anki). Les saisons
+  marquées vues à la main sont gardées à l'identifiant près dans
+  `anime_veille_vues_exactes`, car la fusion par œuvre remplace la saison par
+  sa racine dans la liste. La sauvegarde manuelle les emporte.
+- `last_season_seen` de Crunchyroll n'est utilisé que prudemment : son numéro de
+  saison est souvent faux (Black Clover annonce 6 saisons pour 2 sur AniList).
+- `outils/test_suites.py` (calcul de la chaîne, recalcul en `--incremental`) et
+  `outils/test_suites.js` (choix de la suite, masquage) couvrent ces points.
+
+### MyAnimeList en complément, par Jikan
+
+AniList ne connaît pas toujours une suite déjà annoncée ailleurs. La page
+interroge donc aussi MyAnimeList, par Jikan (`api.jikan.moe/v4`, API non
+officielle, sans clé), **depuis le navigateur**, en tâche de fond après le rendu
+AniList. L'onglet ne l'attend jamais.
+
+- Pour chaque série vue : ses relations MAL (`/anime/{idMal}/relations`), puis
+  la fiche (`/anime/{id}`) de chaque suite inconnue d'AniList. Une suite MAL
+  terminée est suivie jusqu'à 3 crans pour trouver la prochaine à venir. Quand
+  AniList propose déjà la prochaine suite, MAL n'apporte que side stories et
+  versions alternatives.
+- Dédoublonnage par `idMal` : tout ce qu'AniList connaît (chaîne complète,
+  `mal_ids` du profil) est écarté avant même de demander la fiche.
+- Une suite que seul MAL connaît porte l'étiquette « vue sur MyAnimeList ».
+- Dates : celle d'AniList fait foi. Si MAL en annonce une autre (année, ou mois
+  quand les deux en donnent un), la carte ajoute « MAL annonce … ».
+- Débit : une requête toutes les 1,1 s, sous les limites de Jikan (3 par
+  seconde, 60 par minute). Sur un 429, nouvel essai après une pause.
+- Cache de 24 h dans le navigateur (`anime_veille_jikan`). La première
+  ouverture du jour fait le gros du travail (quelques minutes, les cartes
+  arrivent au fil de l'eau), les suivantes presque rien. Un échec n'est jamais
+  mis en cache.
+- **Si Jikan ne répond pas** (8 s par requête, deux échecs d'affilée), une
+  ligne discrète en bas de l'onglet dit « MyAnimeList injoignable, suites
+  AniList seulement », et l'onglet garde les suites AniList. C'est le cas depuis
+  le poste de Nantes, où Jikan part en timeout ; il répond en 4G sur l'iPhone.
+- `outils/test_suites.js` couvre les deux cas, Jikan simulé au format documenté.
 
 ## Le piège du 403 : « API temporarily disabled »
 

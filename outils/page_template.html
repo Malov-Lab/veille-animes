@@ -116,6 +116,9 @@
 
   .empty { text-align: center; color: var(--muted); padding: 38px 20px; border: 1px dashed var(--border); border-radius: var(--radius); font-size: 13.5px; }
   .loading { text-align: center; color: var(--muted); padding: 30px; font-size: 13px; }
+  .pill.mal { background: rgba(46,81,162,.22); color: #9fb6ec; }
+  .mal-ecart { color: var(--muted); font-size: 11px; margin-top: 4px; }
+  .mal-note { color: var(--muted); font-size: 11.5px; text-align: center; margin: 14px 0 0; min-height: 1em; }
   .err { background: rgba(242,204,96,.08); border: 1px solid rgba(242,204,96,.3); color: var(--warn); padding: 11px 13px; border-radius: 10px; font-size: 12.5px; margin-bottom: 12px; }
 
   .toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 13px; flex-wrap: wrap; }
@@ -258,6 +261,7 @@
     <h2>Suites à venir</h2>
     <p class="hint">Les séries que tu as vues dont une suite est annoncée ou en cours.</p>
     <div id="suites"><div class="loading">Chargement…</div></div>
+    <p class="mal-note" id="mal-note"></p>
   </section>
 
   <section id="tab-pourtoi">
@@ -378,6 +382,8 @@ const KEYS = {
   top:     "anime_veille_top",
   roots:   "anime_veille_roots",    // saison AniList -> oeuvre, mis en cache
   backup:  "anime_veille_backup_premerge",
+  vues:    "anime_veille_vues_exactes", // saisons marquees vues, a l'identifiant pres
+  jikan:   "anime_veille_jikan",        // reponses MyAnimeList, 24 h
 };
 
 const read = (key, fallback) => {
@@ -393,6 +399,10 @@ let RATINGS = read(KEYS.rating, {});           // { anilistId: 1..5 }
 let ADDED   = read(KEYS.added, []);            // vues ailleurs, entrees dans la liste
 let REMOVED = new Set(read(KEYS.removed, [])); // sorties de la liste
 let TOP     = read(KEYS.top, []);              // classement personnel, ordonne
+/* Les saisons reellement marquees vues, a l'identifiant pres. ADDED ne suffit
+   pas : la fusion par oeuvre y remplace la saison par sa racine, et l'onglet
+   Suites a besoin de savoir que c'est la saison 2, et pas la 1, qui a ete vue. */
+let SEEN_EXACT = new Set([...read(KEYS.vues, []), ...ADDED.map(a => a.id)]);
 
 /* Le rattachement est mis en cache, donc une erreur s'y installe pour toujours :
    avant le correctif, une requete perdue etait enregistree comme un verdict
@@ -417,6 +427,13 @@ function toast(text = "Enregistré") {
 }
 
 const CR_IDS = new Set(PROFILE.series.map(s => s.anilist_id));
+let LAST_LIVE = null;   // statuts AniList du moment, series et suites
+
+/* Vue pour de vrai : dans l'historique Crunchyroll ou marquee a la main, a
+   l'identifiant pres. Pas « rattachee a une oeuvre de la liste » : une suite
+   est par nature rattachee a une oeuvre vue, et isInList la masquait des sa
+   diffusion (Black Clover saison 2, Tougen Anki, novembre 2026).          */
+const reallySeen = id => !REMOVED.has(id) && (CR_IDS.has(id) || SEEN_EXACT.has(id));
 
 /* ================= une oeuvre, pas une saison =================
    AniList compte un media par saison : « Jujutsu Kaisen » et « Jujutsu Kaisen
@@ -523,6 +540,8 @@ function addToList({ id, title, cover, genres }) {
     ADDED.push({ id, title, cover, genres: genres || [], episodes: 0, last: new Date().toISOString() });
     write(KEYS.added, ADDED);
   }
+  SEEN_EXACT.add(id);
+  write(KEYS.vues, [...SEEN_EXACT]);
   refreshListRoots();
 }
 
@@ -537,6 +556,9 @@ function removeFromList(id) {
   }
   REMOVED.add(id);
   delete RATINGS[id];
+  // L'oeuvre entiere sort : ses saisons marquees vues aussi.
+  for (const v of [...SEEN_EXACT]) if (v === id || rootOf(v) === root) SEEN_EXACT.delete(v);
+  write(KEYS.vues, [...SEEN_EXACT]);
   write(KEYS.removed, [...REMOVED]);
   write(KEYS.rating, RATINGS);
   ADDED = ADDED.filter(a => rootOf(a.id) !== root && a.id !== id);
@@ -1045,27 +1067,302 @@ function renderRetard(live) {
   })).join("") + `</div>`;
 }
 
-function renderSuites() {
+/* ================= suites a venir =================
+   Le profil porte, pour chaque serie vue, toutes les suites a venir de sa
+   chaine SEQUEL (avec leur profondeur) et ses side stories et versions
+   alternatives du premier niveau. On n'en propose que la PROCHAINE : la plus
+   proche dans la chaine, au-dela de ce que Quentin a vu.                   */
+const UPCOMING = new Set(["NOT_YET_RELEASED", "RELEASING"]);
+const SAISONS_FR = { WINTER: "hiver", SPRING: "printemps", SUMMER: "été", FALL: "automne" };
+const MOIS_FR = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet",
+  "août", "septembre", "octobre", "novembre", "décembre"];
+
+/* Date d'une suite AniList, aussi precise que possible : mois, saison, annee. */
+function dateSuite(q) {
+  const y = q.start?.year || q.seasonYear || q.year;
+  if (!y) return null;
+  if (q.start?.year && q.start?.month) return `${MOIS_FR[q.start.month - 1]} ${q.start.year}`;
+  if (q.season && q.seasonYear) return `${SAISONS_FR[q.season] || ""} ${q.seasonYear}`.trim();
+  return String(y);
+}
+
+function suiteRows(live) {
+  const statut = q => (live && live[q.id]?.status) || q.status;
   const rows = [];
+  const deja = new Set();
   for (const s of PROFILE.series) {
-    for (const q of (s.sequels || [])) {
-      if (isInList(q.id)) continue;
-      if (!["NOT_YET_RELEASED", "RELEASING"].includes(q.status)) continue;
-      rows.push({ parent: s, q });
+    // Retiree de la liste = jamais vue : ses suites n'ont rien a faire ici.
+    if (REMOVED.has(s.anilist_id)) continue;
+    const seq = s.sequels || [];
+    const chaine = seq.filter(q => q.relation === "SEQUEL");
+    let vuJusqua = s.seen_depth || 0;
+    for (const q of chaine) if (reallySeen(q.id)) vuJusqua = Math.max(vuJusqua, q.depth || 1);
+    const candidates = chaine.filter(q =>
+      (q.depth || 1) > vuJusqua && !reallySeen(q.id) && UPCOMING.has(statut(q)));
+    const prochaine = Math.min(...candidates.map(q => q.depth || 1));
+    const retenues = [
+      ...candidates.filter(q => (q.depth || 1) === prochaine),
+      ...seq.filter(q => q.relation !== "SEQUEL" && (q.depth || 1) === 1
+        && !reallySeen(q.id) && UPCOMING.has(statut(q))),
+    ];
+    for (const q of retenues) {
+      if (deja.has(q.id)) continue;   // deux series vues d'une meme oeuvre
+      deja.add(q.id);
+      rows.push({ parent: s, q: { ...q, status: statut(q) } });
     }
   }
-  rows.sort((a, b) => (a.q.year || 9999) - (b.q.year || 9999));
-  badge("suites", rows.length);
-  if (!rows.length) return empty("Aucune suite annoncée pour l'instant sur tes séries.");
+  // En cours d'abord, puis par date annoncee, l'inconnu a la fin.
+  const cle = q => q.status === "RELEASING" ? 0
+    : (q.start?.year || q.seasonYear || q.year || 9999) * 100 + (q.start?.month || 13);
+  rows.sort((a, b) => cle(a.q) - cle(b.q));
+  return rows;
+}
 
-  return `<div class="grid">` + rows.map(({ parent, q }) => card({
-    url: q.url, cover: parent.cover,
-    title: q.title,
-    meta: `Suite de ${parent.title_english || parent.title_romaji}`,
-    foot: q.status === "RELEASING"
+/* Les suites que seul MyAnimeList connait, pour les series encore affichees. */
+function malRows() {
+  const affichees = new Set(suiteRows(LAST_LIVE).map(r => r.q.idMal).filter(Boolean));
+  return MAL.extras.filter(x => !REMOVED.has(x.parent.anilist_id) && !affichees.has(x.f.id));
+}
+
+function renderSuites(live = LAST_LIVE) {
+  const rows = suiteRows(live);
+  const extras = malRows();
+  badge("suites", rows.length + extras.length);
+  if (!rows.length && !extras.length) return empty("Aucune suite annoncée pour l'instant sur tes séries.");
+
+  const anilist = rows.map(({ parent, q }) => {
+    // Les dates : celle d'AniList fait foi, l'ecart avec MyAnimeList est signale.
+    const ecart = q.status === "RELEASING" ? null : ecartDates(q, MAL.fiches[q.idMal]);
+    return card({
+      url: q.url, cover: parent.cover,
+      title: q.title,
+      meta: `Suite de ${esc(parent.title_english || parent.title_romaji)}`,
+      foot: (q.status === "RELEASING"
+        ? `<span class="pill ok">En cours</span>`
+        : `<span class="pill new">${esc(dateSuite(q) || "date inconnue")}</span>`)
+        + (ecart ? `<div class="mal-ecart">MAL annonce ${esc(ecart)}</div>` : "")
+    });
+  });
+  const mal = extras.map(({ parent, f, status }) => card({
+    url: f.url, cover: f.image || parent.cover,
+    title: f.titre,
+    meta: `Suite de ${esc(parent.title_english || parent.title_romaji)}`,
+    foot: (status === "RELEASING"
       ? `<span class="pill ok">En cours</span>`
-      : `<span class="pill new">${q.year || "date inconnue"}</span>`
-  })).join("") + `</div>`;
+      : `<span class="pill new">${esc(dateMal(f) || "date inconnue")}</span>`)
+      + ` <span class="pill mal">vue sur MyAnimeList</span>`
+  }));
+  return `<div class="grid">` + [...anilist, ...mal].join("") + `</div>`;
+}
+
+/* ================= MyAnimeList, par Jikan =================
+   AniList ne connait pas toujours une suite deja annoncee ailleurs. Jikan (API
+   non officielle de MyAnimeList) est interroge depuis le navigateur, en tache
+   de fond, apres le rendu AniList : l'onglet ne l'attend jamais. Si Jikan ne
+   repond pas, une ligne le dit en bas de l'onglet, et c'est tout.
+
+   Limites de Jikan : 3 requetes par seconde et 60 par minute. Une requete par
+   seconde et un peu plus tient les deux. Les reponses sont gardees 24 h dans le
+   navigateur : la premiere ouverture fait le gros du travail, les suivantes
+   presque rien.                                                           */
+const JIKAN = {
+  base: "https://api.jikan.moe/v4",
+  gap: 1100,        // ms entre deux requetes
+  timeout: 8000,    // ms avant d'abandonner une requete
+  ttl: 24 * 3600 * 1000,
+  echecsMax: 2,     // echecs reseau d'affilee avant de dire Jikan injoignable
+  profondeur: 3,    // crans de suites MAL suivis au-dela du bout de chaine AniList
+};
+const MAL_STATUT = {
+  "Not yet aired": "NOT_YET_RELEASED",
+  "Currently Airing": "RELEASING",
+  "Finished Airing": "FINISHED",
+};
+const MAL = { etat: "attente", fiches: {}, extras: [] };   // attente, encours, ok, injoignable
+
+let JCACHE = (() => {
+  const brut = read(KEYS.jikan, null);
+  return (brut && brut.v === 1 && brut.items && typeof brut.items === "object") ? brut.items : {};
+})();
+function jcacheGet(path) {
+  const e = JCACHE[path];
+  return e && Date.now() - e.at < JIKAN.ttl ? e : null;
+}
+function jcacheSet(path, data) {
+  const now = Date.now();
+  for (const k of Object.keys(JCACHE)) if (now - JCACHE[k].at >= JIKAN.ttl) delete JCACHE[k];
+  JCACHE[path] = { at: now, data };
+  write(KEYS.jikan, { v: 1, items: JCACHE });
+}
+
+class JikanInjoignable extends Error {}
+const attendre = ms => new Promise(r => setTimeout(r, ms));
+let jikanProchain = 0, jikanEchecs = 0;
+
+/* Ne garde de la reponse que ce dont la page se sert : le cache reste petit. */
+function compacter(path, j) {
+  const d = j && j.data;
+  if (path.endsWith("/relations")) {
+    return (Array.isArray(d) ? d : []).map(r => ({
+      relation: r.relation,
+      ids: (r.entry || []).filter(e => e.type === "anime").map(e => e.mal_id),
+    }));
+  }
+  if (!d) return null;
+  return {
+    id: d.mal_id, titre: d.title_english || d.title, statut: d.status, type: d.type,
+    url: d.url, image: d.images?.jpg?.large_image_url || d.images?.jpg?.image_url || "",
+    date: d.aired?.prop?.from || null, saison: d.season || null, annee: d.year || null,
+  };
+}
+
+async function jikan(path) {
+  const hit = jcacheGet(path);
+  if (hit) return hit.data;
+  if (MAL.etat === "injoignable") throw new JikanInjoignable();
+  for (let essai = 0; essai < 4; essai++) {
+    const now = Date.now();
+    const depart = Math.max(now, jikanProchain);
+    jikanProchain = depart + JIKAN.gap;
+    if (depart > now) await attendre(depart - now);
+
+    const ctl = typeof AbortController === "function" ? new AbortController() : null;
+    const minuteur = setTimeout(() => ctl && ctl.abort(), JIKAN.timeout);
+    let r = null;
+    try {
+      r = await fetch(JIKAN.base + path, ctl ? { signal: ctl.signal } : {});
+    } catch { r = null; }
+    finally { clearTimeout(minuteur); }
+
+    if (!r || r.status >= 500) {          // reseau coupe, delai depasse, panne
+      if (++jikanEchecs >= JIKAN.echecsMax) {
+        MAL.etat = "injoignable";
+        throw new JikanInjoignable();
+      }
+      continue;
+    }
+    jikanEchecs = 0;
+    if (r.status === 429) { await attendre(1500 * (essai + 1)); continue; }
+    if (r.status === 404) { jcacheSet(path, null); return null; }
+    if (!r.ok) return null;               // inattendu : rien n'est fige en cache
+    const data = compacter(path, await r.json());
+    jcacheSet(path, data);
+    return data;
+  }
+  return null;
+}
+
+function dateMal(f) {
+  if (!f) return null;
+  const y = f.date?.year || f.annee;
+  if (!y) return null;
+  if (f.date?.year && f.date?.month) return `${MOIS_FR[f.date.month - 1]} ${f.date.year}`;
+  const saison = { winter: "hiver", spring: "printemps", summer: "été", fall: "automne" }[f.saison];
+  if (saison && f.annee) return `${saison} ${f.annee}`;
+  return String(y);
+}
+
+/* La date MAL, si elle differe de celle d'AniList ; sinon null. Comparees a la
+   precision commune : l'annee, puis le mois quand les deux le donnent.     */
+function ecartDates(q, f) {
+  if (!f) return null;
+  const my = f.date?.year || f.annee, mm = f.date?.month;
+  if (!my) return null;
+  const ay = q.start?.year || q.seasonYear || q.year, am = q.start?.month;
+  if (!ay || ay !== my || (am && mm && am !== mm)) return dateMal(f);
+  return null;
+}
+
+/* Une suite que MAL donne et qu'AniList ne connait pas. Un Sequel termine est
+   suivi plus loin, pour trouver la PROCHAINE suite a venir.               */
+async function suivreMal(s, mid, relation, connus, extras, vus, prof) {
+  if (connus.has(mid) || vus.has(mid)) return;
+  vus.add(mid);
+  const f = await jikan(`/anime/${mid}`);
+  if (!f) return;
+  const status = MAL_STATUT[f.statut];
+  if (UPCOMING.has(status)) {
+    if (!extras.has(mid)) extras.set(mid, { parent: s, f, relation, status });
+    return;
+  }
+  if (relation === "Sequel" && status === "FINISHED" && prof < JIKAN.profondeur) {
+    for (const rel of (await jikan(`/anime/${mid}/relations`)) || []) {
+      if (rel.relation !== "Sequel") continue;
+      for (const n of rel.ids) await suivreMal(s, n, "Sequel", connus, extras, vus, prof + 1);
+    }
+  }
+}
+
+let malTimer = null;
+function majSuitesBientot() {
+  clearTimeout(malTimer);
+  malTimer = setTimeout(() => {
+    $("suites").innerHTML = renderSuites();
+    $("mal-note").textContent = renderMalNote();
+  }, 300);
+}
+
+function renderMalNote() {
+  if (MAL.etat === "encours") return "Recherche de suites sur MyAnimeList…";
+  if (MAL.etat === "injoignable") return "MyAnimeList injoignable, suites AniList seulement";
+  if (MAL.etat === "ok") {
+    const n = malRows().length;
+    return n ? `${n} suite${n > 1 ? "s" : ""} trouvée${n > 1 ? "s" : ""} sur MyAnimeList seulement`
+             : "MyAnimeList consulté, rien de plus qu'AniList";
+  }
+  return "";
+}
+
+async function enrichirMal() {
+  if (MAL.etat !== "attente") return;
+  MAL.etat = "encours";
+  $("mal-note").textContent = renderMalNote();
+  try {
+    // 1. Les dates MAL des suites AniList affichees, pour signaler un ecart.
+    for (const { q } of suiteRows(LAST_LIVE)) {
+      if (!q.idMal || q.status === "RELEASING" || q.idMal in MAL.fiches) continue;
+      MAL.fiches[q.idMal] = await jikan(`/anime/${q.idMal}`);
+      majSuitesBientot();
+    }
+
+    // 2. Les suites que seul MAL connait. Tout ce qu'AniList sait deja, par
+    //    idMal, est ecarte avant meme de demander la fiche.
+    const connus = new Set();
+    for (const s of PROFILE.series) {
+      if (s.idMal) connus.add(s.idMal);
+      for (const id of s.mal_ids || []) connus.add(id);
+      for (const q of s.sequels || []) if (q.idMal) connus.add(q.idMal);
+    }
+    const avecSuite = new Set(suiteRows(LAST_LIVE)
+      .filter(r => r.q.relation === "SEQUEL").map(r => r.parent.anilist_id));
+    const extras = new Map();
+    for (const s of PROFILE.series) {
+      if (REMOVED.has(s.anilist_id) || !s.idMal) continue;
+      // AniList propose deja la prochaine suite : MAL n'apporte que les side
+      // stories et versions alternatives. Sinon, on cherche aussi un Sequel,
+      // depuis la serie vue et depuis le bout de chaine connu d'AniList.
+      const departs = avecSuite.has(s.anilist_id)
+        ? [{ id: s.idMal, types: ["Side Story", "Alternative Version"] }]
+        : [{ id: s.idMal, types: ["Sequel", "Side Story", "Alternative Version"] },
+           ...(s.mal_tail && s.mal_tail !== s.idMal ? [{ id: s.mal_tail, types: ["Sequel"] }] : [])];
+      const vus = new Set();
+      for (const dep of departs) {
+        for (const rel of (await jikan(`/anime/${dep.id}/relations`)) || []) {
+          if (!dep.types.includes(rel.relation)) continue;
+          for (const mid of rel.ids) await suivreMal(s, mid, rel.relation, connus, extras, vus, 0);
+        }
+      }
+      if (extras.size !== MAL.extras.length) { MAL.extras = [...extras.values()]; majSuitesBientot(); }
+    }
+    MAL.extras = [...extras.values()];
+    MAL.etat = "ok";
+  } catch {
+    // Injoignable, ou reponse illisible : la page reste sur AniList.
+    MAL.etat = "injoignable";
+  }
+  clearTimeout(malTimer);
+  $("suites").innerHTML = renderSuites();
+  $("mal-note").textContent = renderMalNote();
 }
 
 function renderPourToi(items, meta) {
@@ -1087,7 +1384,6 @@ function renderPourToi(items, meta) {
 }
 
 let LAST_SEASON = null;
-let LAST_LIVE = null;
 function renderSaison(list) {
   if (list) LAST_SEASON = list;
   const source = LAST_SEASON || [];
@@ -1434,6 +1730,7 @@ $("open-backup").onclick = () => {
     hidden: [...HIDDEN],
     removed: [...REMOVED],
     top: TOP,
+    vues: [...SEEN_EXACT],
     // Emportees pour que l'autre appareil n'ait pas a refaire les requetes
     // de rattachement des saisons a leur oeuvre.
     roots: ROOTS,
@@ -1462,6 +1759,8 @@ $("backup-restore").onclick = () => {
     HIDDEN  = new Set(Array.isArray(data.hidden) ? data.hidden : (data.seen || []));
     REMOVED = new Set(Array.isArray(data.removed) ? data.removed : []);
     TOP     = Array.isArray(data.top) ? data.top : [];
+    SEEN_EXACT = new Set([...(Array.isArray(data.vues) ? data.vues : []), ...ADDED.map(a => a.id)]);
+    write(KEYS.vues, [...SEEN_EXACT]);
     // v3 emporte le rattachement des saisons ; sans lui, il se refera tout seul.
     if (data.roots && typeof data.roots === "object") {
       ROOTS = { ...ROOTS, ...data.roots };
@@ -1507,7 +1806,11 @@ $("recalc").onclick = async () => {
   $("suites").innerHTML = renderSuites();
   $("pourtoi").innerHTML = renderPourToi(RECOS, {});
 
-  const ids = PROFILE.series.map(s => s.anilist_id).filter(Boolean);
+  // Les suites aussi : le profil a jusqu'a une semaine, un statut a pu changer.
+  const ids = [...new Set([
+    ...PROFILE.series.map(s => s.anilist_id),
+    ...PROFILE.series.flatMap(s => (s.sequels || []).map(q => q.id)),
+  ].filter(Boolean))];
   const live = {};
   try {
     for (let i = 0; i < ids.length; i += 50) {
@@ -1515,6 +1818,8 @@ $("recalc").onclick = async () => {
       for (const m of d.Page.media) live[m.id] = m;
     }
     LAST_LIVE = live;
+    $("suites").innerHTML = renderSuites(live);
+    enrichirMal();   // sans await : MyAnimeList ne retarde rien
     $("semaine").innerHTML = renderSemaine(live);
     $("retard").innerHTML = renderRetard(live);
 
@@ -1539,6 +1844,7 @@ $("recalc").onclick = async () => {
     const msg = `<div class="err">Impossible de joindre AniList : ${esc(e.message)}.</div>`;
     for (const id of ["semaine", "retard", "saison"]) $(id).innerHTML = msg;
     $("status").textContent = "AniList injoignable";
+    enrichirMal();
   }
 })();
 
@@ -1553,6 +1859,7 @@ async function regrouperParOeuvre(seasonMedia) {
     }
     const fusionnees = mergeState();
     $("maliste").innerHTML = renderMaListe();
+    $("suites").innerHTML = renderSuites();
     $("montop").innerHTML = renderTop();
     // Les notes viennent de bouger : le classement du retard en depend.
     if (LAST_LIVE) $("retard").innerHTML = renderRetard(LAST_LIVE);
