@@ -175,6 +175,35 @@ toutes connues d'AniList. Trois causes, trois corrections.
 - `outils/test_suites.py` (calcul de la chaîne, recalcul en `--incremental`) et
   `outils/test_suites.js` (choix de la suite, masquage) couvrent ces points.
 
+### MyAnimeList en complément, par Jikan
+
+AniList ne connaît pas toujours une suite déjà annoncée ailleurs. La page
+interroge donc aussi MyAnimeList, par Jikan (`api.jikan.moe/v4`, API non
+officielle, sans clé), **depuis le navigateur**, en tâche de fond après le rendu
+AniList. L'onglet ne l'attend jamais.
+
+- Pour chaque série vue : ses relations MAL (`/anime/{idMal}/relations`), puis
+  la fiche (`/anime/{id}`) de chaque suite inconnue d'AniList. Une suite MAL
+  terminée est suivie jusqu'à 3 crans pour trouver la prochaine à venir. Quand
+  AniList propose déjà la prochaine suite, MAL n'apporte que side stories et
+  versions alternatives.
+- Dédoublonnage par `idMal` : tout ce qu'AniList connaît (chaîne complète,
+  `mal_ids` du profil) est écarté avant même de demander la fiche.
+- Une suite que seul MAL connaît porte l'étiquette « vue sur MyAnimeList ».
+- Dates : celle d'AniList fait foi. Si MAL en annonce une autre (année, ou mois
+  quand les deux en donnent un), la carte ajoute « MAL annonce … ».
+- Débit : une requête toutes les 1,1 s, sous les limites de Jikan (3 par
+  seconde, 60 par minute). Sur un 429, nouvel essai après une pause.
+- Cache de 24 h dans le navigateur (`anime_veille_jikan`). La première
+  ouverture du jour fait le gros du travail (quelques minutes, les cartes
+  arrivent au fil de l'eau), les suivantes presque rien. Un échec n'est jamais
+  mis en cache.
+- **Si Jikan ne répond pas** (8 s par requête, deux échecs d'affilée), une
+  ligne discrète en bas de l'onglet dit « MyAnimeList injoignable, suites
+  AniList seulement », et l'onglet garde les suites AniList. C'est le cas depuis
+  le poste de Nantes, où Jikan part en timeout ; il répond en 4G sur l'iPhone.
+- `outils/test_suites.js` couvre les deux cas, Jikan simulé au format documenté.
+
 ## Le piège du 403 : « API temporarily disabled »
 
 Si un script rend `The AniList API has been temporarily disabled due to severe

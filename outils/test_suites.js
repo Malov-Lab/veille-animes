@@ -32,14 +32,17 @@ const PROFIL = {
     serie(178869, "Clevatess", [q(198946, "SEQUEL", 1, "RELEASING")]),
     // One Piece : deux films en side story, une version alternative.
     serie(21, "ONE PIECE", [
-      q(215855, "SIDE_STORY", 1, "NOT_YET_RELEASED", { title: "ONE PIECE FILM: GOD VALLEY" }),
+      q(215855, "SIDE_STORY", 1, "NOT_YET_RELEASED", { title: "ONE PIECE FILM: GOD VALLEY", idMal: 59999 }),
       q(215856, "SIDE_STORY", 1, "NOT_YET_RELEASED", { title: "ONE PIECE FILM: BAAD" }),
     ], { idMal: 21, mal_ids: [21], mal_tail: 21 }),
     // Deux series de l'historique pour une meme oeuvre : la suite une seule fois.
-    serie(300, "Oeuvre A", [q(302, "SEQUEL", 2, "NOT_YET_RELEASED")]),
+    serie(300, "Oeuvre A", [q(302, "SEQUEL", 2, "NOT_YET_RELEASED")], { idMal: 7000 }),
     serie(301, "Oeuvre A Season 2", [q(302, "SEQUEL", 1, "NOT_YET_RELEASED")]),
     // Serie que Quentin retirera de sa liste.
     serie(400, "Jamais vue", [q(401, "SEQUEL", 1, "NOT_YET_RELEASED")]),
+    // Kaiju : AniList ne connait aucune suite a venir, MyAnimeList si, deux crans
+    // apres le bout de chaine AniList (8001).
+    serie(500, "Kaiju", [], { idMal: 8000, mal_ids: [8000, 8001], mal_tail: 8001 }),
   ],
 };
 
@@ -142,6 +145,103 @@ const ids = rows => rows.map(r => r.q.id);
     check("une suite qui vient de commencer passe en cours",
       rows.find(r => r.q.id === 104)?.q.status === "RELEASING");
     check("les suites en cours viennent en tete", rows[0].q.status === "RELEASING");
+  }
+
+  console.log("\n=== MYANIMELIST JOIGNABLE (reponses Jikan simulees) ===");
+  {
+    // Format documente de Jikan v4 : /anime/{id}/relations et /anime/{id}.
+    const fiche = (mal_id, title, status, from, season = null) => ({ data: {
+      mal_id, url: `https://myanimelist.net/anime/${mal_id}`, title, title_english: null, type: "TV",
+      images: { jpg: { image_url: `https://cdn.myanimelist.net/${mal_id}.jpg`, large_image_url: `https://cdn.myanimelist.net/${mal_id}l.jpg` } },
+      status, aired: { from: null, prop: { from } }, season, year: from.year,
+    } });
+    const rel = (...groupes) => ({ data: groupes.map(([relation, ids]) =>
+      ({ relation, entry: ids.map(mal_id => ({ mal_id, type: "anime", name: `#${mal_id}`, url: "" })) })) });
+    const JIKAN_SIMULE = {
+      "/anime/5004": fiche(5004, "Frieren S4", "Not yet aired", { day: null, month: 4, year: 2027 }),
+      "/anime/59999": fiche(59999, "ONE PIECE FILM: GOD VALLEY", "Not yet aired", { day: 12, month: 12, year: 2026 }),
+      // One Piece : le film deja connu d'AniList, et un special que seul MAL connait.
+      "/anime/21/relations": rel(["Side Story", [59999, 21001]], ["Adaptation", [13]]),
+      "/anime/21001": fiche(21001, "ONE PIECE Special", "Not yet aired", { day: null, month: null, year: 2027 }),
+      // Oeuvre A : AniList propose deja sa prochaine suite, la suite MAL est ignoree.
+      "/anime/7000/relations": rel(["Sequel", [7001]]),
+      "/anime/7001": fiche(7001, "Oeuvre A MAL", "Not yet aired", { year: 2027, month: 1 }),
+      // Kaiju : 8001 est le bout de chaine AniList, 8002 terminee inconnue d'AniList, 8003 annoncee.
+      "/anime/8000/relations": rel(["Sequel", [8001]]),
+      "/anime/8001/relations": rel(["Prequel", [8000]], ["Sequel", [8002]]),
+      "/anime/8002": fiche(8002, "Kaiju Season 3", "Finished Airing", { year: 2025, month: 4 }),
+      "/anime/8002/relations": rel(["Prequel", [8001]], ["Sequel", [8003]]),
+      "/anime/8003": fiche(8003, "Kaiju Season 4", "Not yet aired", { year: 2027, month: null }, "spring"),
+    };
+    const appels = [];
+    const fetchSimule = async url => {
+      if (!url.startsWith("https://api.jikan.moe/v4")) throw new Error("hors Jikan : " + url);
+      const path = url.replace("https://api.jikan.moe/v4", "");
+      appels.push(path);
+      const corps = JIKAN_SIMULE[path];
+      return corps ? { ok: true, status: 200, json: async () => corps }
+                   : { ok: false, status: 404, json: async () => ({}) };
+    };
+    const store = new Map();
+    const { S } = monter({ fetch: fetchSimule, store });
+    S.JIKAN.gap = 0;
+    await S.enrichirMal();
+    const html = S.renderSuites(null);
+    const extras = S.MAL.extras.map(x => x.f.id);
+    check("Jikan a repondu, etat ok", S.MAL.etat === "ok");
+    check("la suite que seul MAL connait est proposee, deux crans apres AniList", extras.includes(8003));
+    check("avec l'etiquette « vue sur MyAnimeList »",
+      html.includes("Kaiju Season 4") && html.includes("vue sur MyAnimeList"));
+    check("et la date MAL, faute de mois, la saison", html.includes("printemps 2027"));
+    check("la suite MAL terminee n'est pas proposee", !extras.includes(8002));
+    check("le film deja connu d'AniList n'est pas propose une deuxieme fois (idMal)",
+      !extras.includes(59999) && (html.match(/GOD VALLEY/g) || []).length === 1);
+    check("le special que seul MAL connait est propose", extras.includes(21001));
+    check("AniList propose deja la suivante d'Oeuvre A : pas de suite MAL en plus", !extras.includes(7001));
+    check("une relation deja connue d'AniList ne coute pas de fiche", !appels.includes("/anime/8001"));
+    check("ecart de date : la date AniList reste, MAL annonce la sienne",
+      html.includes("janvier 2027") && html.includes("MAL annonce avril 2027"));
+    check("AniList sans date, MAL avec : l'ecart est signale", html.includes("MAL annonce décembre 2026"));
+    check("2 suites MyAnimeList comptees dans la ligne du bas", S.renderMalNote().startsWith("2 suites trouvées"));
+    const cache = JSON.parse(store.get("anime_veille_jikan") || "null");
+    check("les reponses sont gardees dans le navigateur", !!cache && cache.v === 1 && "/anime/8003" in cache.items);
+
+    // Rechargement le lendemain matin, reseau coupe : le cache de 24 h suffit.
+    const { S: S2 } = monter({ store });
+    S2.JIKAN.gap = 0;
+    await S2.enrichirMal();
+    check("dans les 24 h, le cache suffit sans reseau", S2.MAL.etat === "ok"
+      && S2.MAL.extras.some(x => x.f.id === 8003));
+    // Le surlendemain, le cache a expire : Jikan est redemande.
+    const vieux = JSON.parse(store.get("anime_veille_jikan"));
+    for (const k of Object.keys(vieux.items)) vieux.items[k].at -= 25 * 3600 * 1000;
+    store.set("anime_veille_jikan", JSON.stringify(vieux));
+    const { S: S3 } = monter({ store });
+    S3.JIKAN.gap = 0; S3.JIKAN.timeout = 50;
+    await S3.enrichirMal();
+    check("au-dela de 24 h, le cache ne sert plus", S3.MAL.etat === "injoignable");
+  }
+
+  console.log("\n=== MYANIMELIST INJOIGNABLE ===");
+  {
+    // Comme depuis le PC : la connexion a Jikan ne repond jamais.
+    let appels = 0;
+    const pendu = (url, opts = {}) => new Promise((_, rej) => {
+      if (String(url).includes("api.jikan.moe")) appels++;
+      if (opts.signal) opts.signal.addEventListener("abort", () => rej(new Error("delai depasse")));
+    });
+    const store = new Map();
+    const { S } = monter({ fetch: pendu, store });
+    S.JIKAN.gap = 0; S.JIKAN.timeout = 50;
+    const t0 = Date.now();
+    await S.enrichirMal();
+    const html = S.renderSuites(null);
+    check("Jikan est declare injoignable", S.MAL.etat === "injoignable");
+    check("apres deux essais seulement, sans insister", appels === 2 && Date.now() - t0 < 2000);
+    check("la ligne discrete le dit", S.renderMalNote() === "MyAnimeList injoignable, suites AniList seulement");
+    check("l'onglet garde les suites AniList, sans « Chargement »",
+      html.includes("Suite 104") && !html.includes("Chargement") && !html.includes("vue sur MyAnimeList"));
+    check("un echec n'est pas mis en cache", !store.has("anime_veille_jikan"));
   }
 
   console.log(`\n=== ${ok} verifications passees, ${ko} echecs ===`);
